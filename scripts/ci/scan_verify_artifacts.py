@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -48,12 +49,17 @@ def load_allowlist() -> set[str]:
 
 def check_metrics(path: str) -> int:
     allowed = load_allowlist()
-    rc = 0
     try:
-        lines = open(path, "r", encoding="utf-8").readlines()
+        with open(path, encoding="utf-8") as lines:
+            return _check_metric_lines(path, lines, allowed)
     except FileNotFoundError:
         print(f"{path}: file not found", file=sys.stderr)
         return 2
+
+
+def _check_metric_lines(path: str, lines: Iterable[str], allowed: set[str]) -> int:
+    """Keep physical line numbers while processing one record at a time."""
+    rc = 0
     for i, line in enumerate(lines, 1):
         line = line.strip()
         if not line:
@@ -64,14 +70,18 @@ def check_metrics(path: str) -> int:
             print(f"{path}:{i}: invalid JSON — {e}", file=sys.stderr)
             rc = 2
             continue
-        extra = set(obj.keys()) - allowed
+        if not isinstance(obj, dict):
+            print(f"{path}:{i}: expected a JSON object", file=sys.stderr)
+            rc = 2
+            continue
+        extra = obj.keys() - allowed
         if extra:
             print(f"{path}:{i}: unknown fields {sorted(extra)}", file=sys.stderr)
             rc = 2
     return rc
 
 
-def check_claims() -> int:
+def _claim_sources() -> list[Path]:
     scan_targets: list[Path] = []
     verify_dir = REPO_ROOT / "docs" / "verify"
     if verify_dir.is_dir():
@@ -82,31 +92,34 @@ def check_claims() -> int:
     ):
         if candidate.is_file():
             scan_targets.append(candidate)
+    return scan_targets
 
+
+def _claim_problem(claim_path: str) -> str | None:
+    if not (REPO_ROOT / claim_path).exists():
+        return "path missing on disk"
+    # A single matching commit is sufficient, even for files with a long history.
+    result = subprocess.run(
+        ["git", "log", "--all", "-1", "--format=%H", "--", claim_path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    return None if result.stdout.strip() else "no git history (vapor deploy)"
+
+
+def check_claims() -> int:
     rc = 0
-    for f in scan_targets:
+    for f in _claim_sources():
         try:
             text = f.read_text(encoding="utf-8")
         except Exception:
             continue
         for marker, claim_path in iter_positive_claims(text):
-            fs_path = REPO_ROOT / claim_path
-            if not fs_path.exists():
+            problem = _claim_problem(claim_path)
+            if problem:
                 print(
-                    f"{f}: positive claim '{marker}: {claim_path}' — path missing on disk",
-                    file=sys.stderr,
-                )
-                rc = 2
-                continue
-            result = subprocess.run(
-                ["git", "log", "--all", "--format=%H", "--", claim_path],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-            )
-            if not result.stdout.strip():
-                print(
-                    f"{f}: positive claim '{marker}: {claim_path}' — no git history (vapor deploy)",
+                    f"{f}: positive claim '{marker}: {claim_path}' — {problem}",
                     file=sys.stderr,
                 )
                 rc = 2
